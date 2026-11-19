@@ -43,9 +43,11 @@ def import_credential(
     """Detect and import an existing local credential for `provider`."""
     provider = provider.strip().lower()
     cred_name = name or provider
-    path = Path(from_path).expanduser() if from_path else None
+    if from_path is not None and from_env is not None:
+        raise ImportError_("choose either --from-path or --from-env")
+    path = Path(from_path).expanduser() if from_path is not None else None
 
-    if from_env:
+    if from_env is not None:
         val = os.environ.get(from_env, "").strip()
         if not val:
             raise ImportError_(f"environment variable {from_env!r} is not set or empty")
@@ -119,18 +121,23 @@ def _import_github(path: Path | None) -> dict[str, str]:
         except FileNotFoundError:
             pass
         cfg_dir = os.environ.get("GH_CONFIG_DIR")
-        path = (Path(cfg_dir) if cfg_dir else Path.home() / ".config" / "gh") / "hosts.yml"
+        hosts_path = (Path(cfg_dir) if cfg_dir else Path.home() / ".config" / "gh") / "hosts.yml"
+    else:
+        hosts_path = path
 
-    if path.exists():
-        text = path.read_text()
-        m_tok = re.search(r"oauth_token:\s*(\S+)", text)
-        if m_tok:
-            out = {"token": m_tok.group(1).strip("\"'")}
-            m_user = re.search(r"user:\s*(\S+)", text)
+    if hosts_path.exists():
+        text = hosts_path.read_text()
+        m_tok = re.search(r"^[ \t]*oauth_token:[ \t]*(\S+)", text, re.MULTILINE)
+        token = m_tok.group(1).strip("\"'") if m_tok else ""
+        if token:
+            out = {"token": token}
+            m_user = re.search(r"^[ \t]*user:[ \t]*(\S+)", text, re.MULTILINE)
             if m_user:
                 out["user"] = m_user.group(1).strip("\"'")
             return out
 
+    if path is not None:
+        raise ImportError_(f"no GitHub token found in {path}")
     return _import_from_env_or_file("github", None)
 
 
@@ -159,6 +166,9 @@ def _import_aws(path: Path | None, profile: str) -> dict[str, str]:
                 if region:
                     out["region"] = region
                 return out
+    missing = f"no AWS credentials found for profile {profile!r} in {creds_path}"
+    if path is not None or profile != "default":
+        raise ImportError_(missing)
     akid = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
     secret = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
     if akid and secret:
@@ -170,7 +180,7 @@ def _import_aws(path: Path | None, profile: str) -> dict[str, str]:
                 os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
             ).strip()
         return out
-    raise ImportError_(f"no AWS credentials found for profile {profile!r} in {creds_path}")
+    raise ImportError_(missing)
 
 
 def _import_npm(path: Path | None) -> dict[str, str]:
@@ -178,8 +188,11 @@ def _import_npm(path: Path | None) -> dict[str, str]:
     if npmrc.exists():
         for line in npmrc.read_text().splitlines():
             m = re.search(r"_authToken\s*=\s*(\S+)", line)
-            if m:
-                return {"token": m.group(1).strip("\"'")}
+            token = m.group(1).strip("\"'") if m else ""
+            if token:
+                return {"token": token}
+    if path is not None:
+        raise ImportError_(f"no npm token found in {path}")
     return _import_from_env_or_file("npm", None)
 
 
@@ -241,6 +254,8 @@ def _import_huggingface(path: Path | None) -> dict[str, str]:
         tok = token_path.read_text().strip()
         if tok:
             return {"token": tok}
+    if path is not None:
+        raise ImportError_(f"no Hugging Face token found in {path}")
     return _import_from_env_or_file("huggingface", None)
 
 
@@ -249,8 +264,12 @@ def _import_pypi(path: Path | None) -> dict[str, str]:
     if pypirc.exists():
         cp = configparser.RawConfigParser()
         cp.read(pypirc)
-        if cp.has_section("pypi") and cp["pypi"].get("password"):
-            return {"token": cp["pypi"]["password"].strip()}
+        if cp.has_section("pypi"):
+            token = cp["pypi"].get("password", "").strip()
+            if token:
+                return {"token": token}
+    if path is not None:
+        raise ImportError_(f"no PyPI token found in {path}")
     return _import_from_env_or_file("pypi", None)
 
 

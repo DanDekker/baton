@@ -512,6 +512,51 @@ def test_cred_import_from_files_and_env(env, tmp_path, monkeypatch, capsys):
     capsys.readouterr()
 
 
+@pytest.mark.parametrize(("provider", "source", "variables"), [
+    ("github", "github.com:\n    oauth_token:\n    user: octo\n", {"GH_TOKEN": "ambient-token"}),
+    ("aws", "[other]\n", {
+        "AWS_ACCESS_KEY_ID": "AKIA" + "W" * 16,
+        "AWS_SECRET_ACCESS_KEY": "s" * 40,
+    }),
+    ("npm", "registry=https://registry.npmjs.org/\n", {"NPM_TOKEN": "ambient-token"}),
+    ("huggingface", "\n", {"HF_TOKEN": "ambient-token"}),
+    ("pypi", "[pypi]\npassword =\n", {"UV_PUBLISH_TOKEN": "ambient-token"}),
+])
+def test_import_uses_only_the_selected_file(
+    env, tmp_path, monkeypatch, capsys, provider, source, variables
+):
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    target = tmp_path / "credentials"
+    target.write_text(source, encoding="utf-8")
+
+    assert main(["import", provider, "--from-path", str(target), "--state-dir", str(env)]) == 1
+    assert str(target) in capsys.readouterr().err
+    with Vault(state_dir=env) as vault:
+        assert vault.list_credentials() == []
+
+
+def test_import_rejects_a_source_without_a_provider(env, monkeypatch, capsys):
+    def unexpected_import():
+        pytest.fail("bulk import ran with a single-provider option")
+
+    monkeypatch.setattr("baton_auth.importer.import_all", unexpected_import)
+    assert main(["cred", "import", "--from-env", "GH_TOKEN", "--state-dir", str(env)]) == 1
+    assert "require a single provider" in capsys.readouterr().err
+
+
+def test_aws_import_does_not_fall_back_when_a_named_profile_is_missing(
+    env, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIA" + "W" * 16)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s" * 40)
+
+    assert main(["import", "aws", "--profile", "work", "--state-dir", str(env)]) == 1
+    assert "profile 'work'" in capsys.readouterr().err
+    assert main(["import", "aws", "--state-dir", str(env)]) == 0
+
+
 def test_zero_ceremony_add_run_http_and_list(env, monkeypatch, capsys):
     from io import StringIO
     import httpx

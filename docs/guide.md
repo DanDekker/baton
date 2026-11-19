@@ -22,6 +22,8 @@ baton add github            # or prompt privately for a single service
 baton list
 ```
 
+To import from a specific file, run `baton import aws --from-path ./credentials --profile work`. If the selected source has no matching credential, Baton reports an error. Use `--from-env VAR` to select a token from one environment variable instead.
+
 Run a command or send an HTTP request using a credential name, a context name, or the default context:
 
 ```bash

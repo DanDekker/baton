@@ -236,6 +236,10 @@ def cmd_cred_rm(v: Vault, args: argparse.Namespace) -> int:
 
 def cmd_cred_import(v: Vault, args: argparse.Namespace) -> int:
     if not args.provider or args.provider == "all":
+        if args.name is not None or args.from_path is not None or args.from_env is not None:
+            raise BatonError("--name, --from-path and --from-env require a single provider")
+        if args.profile is not None:
+            raise BatonError("--profile requires a single provider")
         creds = importer.import_all()
         if not creds:
             raise BatonError("no local credentials detected to import")
@@ -244,7 +248,7 @@ def cmd_cred_import(v: Vault, args: argparse.Namespace) -> int:
             importer.import_credential(
                 args.provider,
                 name=args.name,
-                profile=args.profile,
+                profile=args.profile if args.profile is not None else "default",
                 from_path=args.from_path,
                 from_env=args.from_env,
             )
@@ -654,9 +658,10 @@ def build_parser() -> argparse.ArgumentParser:
         ip.add_argument("provider", nargs="?", help="provider name (omit to auto-import all detected logins)")
         ip.add_argument("--name", help="credential name in vault (default: provider name)")
         ip.add_argument("--context", help="create or update this context with the credential")
-        ip.add_argument("--profile", default="default", help="AWS profile or Docker registry")
-        ip.add_argument("--from-path", help="path to config or token file")
-        ip.add_argument("--from-env", help="environment variable holding the token")
+        ip.add_argument("--profile", help="AWS profile or Docker registry")
+        source = ip.add_mutually_exclusive_group()
+        source.add_argument("--from-path", help="import credentials from this config or token file")
+        source.add_argument("--from-env", help="read only this environment variable")
 
     top_add = sub.add_parser(
         "add",
