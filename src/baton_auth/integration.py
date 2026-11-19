@@ -137,10 +137,7 @@ Never ask the operator to paste secrets into chat, and never run `baton env --re
 def write_agent_instructions(path: str | Path = "AGENTS.md") -> Path:
     """Add or update the Baton section in an AGENTS.md / CLAUDE.md file."""
     target = Path(path).expanduser()
-    try:
-        existing = target.read_bytes().decode("utf-8")
-    except FileNotFoundError:
-        existing = ""
+    existing = _read_config_text(target) or ""
     line_ending = re.search(r"\r\n|\r|\n", existing)
     newline = line_ending.group() if line_ending else "\n"
     section = AGENT_INSTRUCTIONS.replace("\n", newline)
@@ -219,10 +216,13 @@ def write_hermes_config(path: str | Path, state_dir: str | None = None, remote: 
     target = Path(path).expanduser()
     yaml = YAML()
     yaml.preserve_quotes = True
+    source = _read_config_text(target)
     try:
-        current = yaml.load(target.read_text()) if target.exists() else CommentedMap()
-    except (OSError, YAMLError) as exc:
-        raise BatonError(f"cannot read Hermes YAML config {target}: {exc}") from exc
+        current = yaml.load(source) if source is not None else None
+    except YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise BatonError(f"cannot read Hermes YAML config {target}: invalid YAML{location}") from exc
     if current is None:
         current = CommentedMap()
     if not isinstance(current, dict):
@@ -261,16 +261,27 @@ def write_hermes_config(path: str | Path, state_dir: str | None = None, remote: 
     return target
 
 
+def _read_config_text(target: Path) -> str | None:
+    try:
+        return target.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise BatonError(f"cannot read {target}: expected UTF-8 text") from exc
+    except OSError as exc:
+        raise BatonError(f"cannot read {target}: {exc.strerror}") from exc
+
+
 def _read_json_object(target: Path) -> dict[str, Any]:
-    if target.exists():
-        try:
-            current = json.loads(target.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BatonError(f"cannot read JSON config {target}: {exc}") from exc
-        if not isinstance(current, dict):
-            raise BatonError(f"JSON config {target} must be an object")
-    else:
-        current = {}
+    source = _read_config_text(target)
+    if source is None:
+        return {}
+    try:
+        current = json.loads(source)
+    except json.JSONDecodeError as exc:
+        raise BatonError(f"cannot read JSON config {target}: {exc}") from exc
+    if not isinstance(current, dict):
+        raise BatonError(f"JSON config {target} must be an object")
     return current
 
 

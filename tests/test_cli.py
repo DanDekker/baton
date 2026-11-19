@@ -148,6 +148,32 @@ def test_muse_code_refuses_ambiguous_mcp_keys(env, tmp_path, capsys):
     assert "both Muse MCP keys" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("client", ["generic", "hermes-agent", "agents-md"])
+def test_setup_reports_invalid_file_encoding(tmp_path, capsys, client):
+    target = tmp_path / "config"
+    original = b"invalid UTF-8: \xff"
+    target.write_bytes(original)
+
+    assert main(["setup", "--client", client, "--output", str(target)]) == 1
+    error = capsys.readouterr().err
+    assert str(target) in error
+    assert "expected UTF-8 text" in error
+    assert target.read_bytes() == original
+
+
+def test_hermes_setup_reports_yaml_location_without_echoing_values(tmp_path, capsys):
+    target = tmp_path / "config.yaml"
+    original = "mcp_servers: {}\nenv: {TOKEN: example-token] }\n"
+    target.write_text(original, encoding="utf-8")
+
+    assert main(["setup", "--client", "hermes-agent", "--output", str(target)]) == 1
+    error = capsys.readouterr().err
+    assert str(target) in error
+    assert "invalid YAML at line 2, column " in error
+    assert "example-token" not in error
+    assert target.read_text(encoding="utf-8") == original
+
+
 def test_setup_zed_windsurf_claude_desktop_and_agents_md(env, tmp_path):
     zed_file = tmp_path / "zed.json"
     zed_file.write_text('{"theme": "One Dark"}')
