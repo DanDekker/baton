@@ -1,12 +1,13 @@
 import base64
 import json
 import os
+import subprocess
 import sys
 
 import pytest
 from ruamel.yaml import YAML
 
-from baton_auth import broker
+from baton_auth import broker, importer
 from baton_auth.cli import build_parser, main
 from baton_auth.vault import Vault
 
@@ -555,6 +556,67 @@ def test_aws_import_does_not_fall_back_when_a_named_profile_is_missing(
     assert main(["import", "aws", "--profile", "work", "--state-dir", str(env)]) == 1
     assert "profile 'work'" in capsys.readouterr().err
     assert main(["import", "aws", "--state-dir", str(env)]) == 0
+
+
+def test_bulk_import_continues_past_unreadable_credentials(env, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(importer, "_AUTO_IMPORT_ORDER", ("aws", "npm", "docker", "openai"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-fixture-token")
+    aws = tmp_path / ".aws" / "credentials"
+    aws.parent.mkdir()
+    aws.write_text("aws_secret_access_key = fixture-secret\n", encoding="utf-8")
+    (tmp_path / ".npmrc").write_bytes(b"\xff")
+    docker = tmp_path / ".docker" / "config.json"
+    docker.parent.mkdir()
+    docker.write_text('{"auths": fixture-secret}', encoding="utf-8")
+
+    assert main(["import", "--state-dir", str(env)]) == 0
+    output = capsys.readouterr()
+    assert "imported openai" in output.out
+    assert "fixture-secret" not in output.out + output.err
+    with Vault(state_dir=env) as vault:
+        assert [row["name"] for row in vault.list_credentials()] == ["openai"]
+
+
+def test_explicit_import_reports_a_malformed_ini_without_echoing_its_contents(env, tmp_path, capsys):
+    source = tmp_path / "credentials"
+    source.write_text("aws_secret_access_key = local-fixture-secret\n", encoding="utf-8")
+
+    assert main(["import", "aws", "--from-path", str(source), "--state-dir", str(env)]) == 1
+    error = capsys.readouterr().err
+    assert str(source) in error
+    assert "invalid INI configuration" in error
+    assert "local-fixture-secret" not in error
+
+
+def test_docker_import_looks_past_malformed_auth_entries(env, tmp_path):
+    source = tmp_path / "config.json"
+    source.write_text(json.dumps({"auths": {
+        "broken.example": {"auth": "@bad-padding"},
+        "empty.example": {"auth": base64.b64encode(b"user:").decode()},
+        "valid.example": {"auth": base64.b64encode(b"user:pass:word").decode()},
+    }}), encoding="utf-8")
+
+    assert main(["import", "docker", "--from-path", str(source), "--state-dir", str(env)]) == 0
+    with Vault(state_dir=env) as vault:
+        assert vault.get_credential("docker").secret == {
+            "registry": "valid.example", "username": "user", "password": "pass:word",
+        }
+
+
+def test_github_import_uses_local_config_if_gh_times_out(env, tmp_path, monkeypatch):
+    def time_out(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(importer.subprocess, "run", time_out)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "hosts.yml").write_text(
+        "github.com:\n    user: octo\n    oauth_token: github-fixture-token\n", encoding="utf-8"
+    )
+
+    assert main(["import", "github", "--state-dir", str(env)]) == 0
+    with Vault(state_dir=env) as vault:
+        assert vault.get_credential("github").secret["token"] == "github-fixture-token"
 
 
 def test_zero_ceremony_add_run_http_and_list(env, monkeypatch, capsys):

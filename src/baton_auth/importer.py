@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import configparser
 import json
 import os
@@ -106,6 +107,28 @@ def import_all() -> list[Credential]:
     return found
 
 
+def _read_source(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise ImportError_(f"cannot read {path}: expected UTF-8 text") from exc
+    except OSError as exc:
+        raise ImportError_(f"cannot read {path}: {exc.strerror}") from exc
+
+
+def _read_ini(path: Path) -> configparser.RawConfigParser:
+    config = configparser.RawConfigParser()
+    source = _read_source(path)
+    if source is not None:
+        try:
+            config.read_string(source, source=str(path))
+        except configparser.Error as exc:
+            raise ImportError_(f"invalid INI configuration in {path}") from exc
+    return config
+
+
 def _import_github(path: Path | None) -> dict[str, str]:
     if path is None:
         try:
@@ -118,15 +141,15 @@ def _import_github(path: Path | None) -> dict[str, str]:
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return {"token": proc.stdout.strip()}
-        except FileNotFoundError:
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
             pass
         cfg_dir = os.environ.get("GH_CONFIG_DIR")
         hosts_path = (Path(cfg_dir) if cfg_dir else Path.home() / ".config" / "gh") / "hosts.yml"
     else:
         hosts_path = path
 
-    if hosts_path.exists():
-        text = hosts_path.read_text()
+    text = _read_source(hosts_path)
+    if text is not None:
         m_tok = re.search(r"^[ \t]*oauth_token:[ \t]*(\S+)", text, re.MULTILINE)
         token = m_tok.group(1).strip("\"'") if m_tok else ""
         if token:
@@ -143,29 +166,23 @@ def _import_github(path: Path | None) -> dict[str, str]:
 
 def _import_aws(path: Path | None, profile: str) -> dict[str, str]:
     creds_path = path or (Path.home() / ".aws" / "credentials")
-    if creds_path.exists():
-        cp = configparser.RawConfigParser()
-        cp.read(creds_path)
-        if cp.has_section(profile):
-            sec = cp[profile]
-            akid = sec.get("aws_access_key_id", "").strip()
-            secret = sec.get("aws_secret_access_key", "").strip()
-            if akid and secret:
-                out = {"access_key_id": akid, "secret_access_key": secret}
-                if sec.get("aws_session_token"):
-                    out["session_token"] = sec["aws_session_token"].strip()
-                region = sec.get("region", "").strip()
-                if not region:
-                    cfg_path = creds_path.parent / "config"
-                    if cfg_path.exists():
-                        cfg = configparser.RawConfigParser()
-                        cfg.read(cfg_path)
-                        cfg_sec = "default" if profile == "default" else f"profile {profile}"
-                        if cfg.has_section(cfg_sec) and cfg[cfg_sec].get("region"):
-                            region = cfg[cfg_sec]["region"].strip()
-                if region:
-                    out["region"] = region
-                return out
+    config = _read_ini(creds_path)
+    if config.has_section(profile):
+        section = config[profile]
+        akid = section.get("aws_access_key_id", "").strip()
+        secret = section.get("aws_secret_access_key", "").strip()
+        if akid and secret:
+            out = {"access_key_id": akid, "secret_access_key": secret}
+            if section.get("aws_session_token"):
+                out["session_token"] = section["aws_session_token"].strip()
+            region = section.get("region", "").strip()
+            if not region:
+                settings = _read_ini(creds_path.parent / "config")
+                region_section = "default" if profile == "default" else f"profile {profile}"
+                region = settings.get(region_section, "region", fallback="").strip()
+            if region:
+                out["region"] = region
+            return out
     missing = f"no AWS credentials found for profile {profile!r} in {creds_path}"
     if path is not None or profile != "default":
         raise ImportError_(missing)
@@ -185,12 +202,12 @@ def _import_aws(path: Path | None, profile: str) -> dict[str, str]:
 
 def _import_npm(path: Path | None) -> dict[str, str]:
     npmrc = path or (Path.home() / ".npmrc")
-    if npmrc.exists():
-        for line in npmrc.read_text().splitlines():
-            m = re.search(r"_authToken\s*=\s*(\S+)", line)
-            token = m.group(1).strip("\"'") if m else ""
-            if token:
-                return {"token": token}
+    source = _read_source(npmrc) or ""
+    for line in source.splitlines():
+        m = re.search(r"_authToken\s*=\s*(\S+)", line)
+        token = m.group(1).strip("\"'") if m else ""
+        if token:
+            return {"token": token}
     if path is not None:
         raise ImportError_(f"no npm token found in {path}")
     return _import_from_env_or_file("npm", None)
@@ -198,9 +215,10 @@ def _import_npm(path: Path | None) -> dict[str, str]:
 
 def _import_kube(path: Path | None) -> dict[str, str]:
     kc = path or Path(os.environ.get("KUBECONFIG", "").split(":")[0] or (Path.home() / ".kube" / "config"))
-    if not kc.exists():
+    source = _read_source(kc)
+    if source is None:
         raise ImportError_(f"kubeconfig not found at {kc}")
-    return {"kubeconfig": kc.read_text()}
+    return {"kubeconfig": source}
 
 
 def _import_gcp(path: Path | None) -> dict[str, str]:
@@ -208,26 +226,42 @@ def _import_gcp(path: Path | None) -> dict[str, str]:
         os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
         or (Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
     )
-    if not adc.exists():
+    source = _read_source(adc)
+    if source is None:
         raise ImportError_(f"GCP credentials file not found at {adc}")
-    return {"service_account_json": adc.read_text()}
+    return {"service_account_json": source}
 
 
 def _import_docker(path: Path | None, registry: str | None) -> dict[str, str]:
     cfg_path = path or (Path.home() / ".docker" / "config.json")
-    if not cfg_path.exists():
+    source = _read_source(cfg_path)
+    if source is None:
         raise ImportError_(f"Docker config not found at {cfg_path}")
-    data = json.loads(cfg_path.read_text())
-    auths = data.get("auths") or {}
-    targets = [registry] if registry else list(auths.keys())
+    try:
+        data = json.loads(source)
+    except (ValueError, RecursionError) as exc:
+        location = f" at line {exc.lineno}" if isinstance(exc, json.JSONDecodeError) else ""
+        raise ImportError_(f"invalid JSON in Docker config {cfg_path}{location}") from exc
+    if not isinstance(data, dict):
+        raise ImportError_(f"Docker config {cfg_path} must be an object")
+    auths = data.get("auths")
+    if auths is None:
+        auths = {}
+    if not isinstance(auths, dict):
+        raise ImportError_(f"auths in Docker config {cfg_path} must be an object")
+    targets = [registry] if registry else auths
     for reg in targets:
-        entry = auths.get(reg) or {}
-        raw_auth = entry.get("auth")
-        if raw_auth:
-            decoded = base64.b64decode(raw_auth).decode(errors="replace")
-            if ":" in decoded:
-                user, password = decoded.split(":", 1)
-                return {"username": user, "password": password, "registry": reg}
+        entry = auths.get(reg)
+        raw_auth = entry.get("auth") if isinstance(entry, dict) else None
+        if not isinstance(raw_auth, str) or not raw_auth:
+            continue
+        try:
+            decoded = base64.b64decode(raw_auth.encode("ascii"), validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeError):
+            continue
+        user, _, password = decoded.partition(":")
+        if user and password:
+            return {"username": user, "password": password, "registry": reg}
     raise ImportError_(f"no decoded auth entry found in {cfg_path}")
 
 
@@ -235,25 +269,26 @@ def _import_ssh(path: Path | None) -> dict[str, str]:
     ssh_dir = Path.home() / ".ssh"
     candidates = [path] if path else [ssh_dir / "id_ed25519", ssh_dir / "id_rsa"]
     for cand in candidates:
-        if cand and cand.exists():
-            out = {"private_key": cand.read_text().rstrip("\n"), "key_name": cand.name}
-            pub = cand.with_suffix(cand.suffix + ".pub")
-            if pub.exists():
-                out["public_key"] = pub.read_text().rstrip("\n")
-            kh = cand.parent / "known_hosts"
-            if kh.exists():
-                out["known_hosts"] = kh.read_text()
-            return out
+        private_key = _read_source(cand)
+        if private_key is None:
+            continue
+        out = {"private_key": private_key.rstrip("\n"), "key_name": cand.name}
+        public_key = _read_source(cand.with_suffix(cand.suffix + ".pub"))
+        if public_key is not None:
+            out["public_key"] = public_key.rstrip("\n")
+        known_hosts = _read_source(cand.parent / "known_hosts")
+        if known_hosts is not None:
+            out["known_hosts"] = known_hosts
+        return out
     raise ImportError_("no SSH private key found in ~/.ssh")
 
 
 def _import_huggingface(path: Path | None) -> dict[str, str]:
     hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
     token_path = path or (hf_home / "token")
-    if token_path.exists():
-        tok = token_path.read_text().strip()
-        if tok:
-            return {"token": tok}
+    token = (_read_source(token_path) or "").strip()
+    if token:
+        return {"token": token}
     if path is not None:
         raise ImportError_(f"no Hugging Face token found in {path}")
     return _import_from_env_or_file("huggingface", None)
@@ -261,13 +296,9 @@ def _import_huggingface(path: Path | None) -> dict[str, str]:
 
 def _import_pypi(path: Path | None) -> dict[str, str]:
     pypirc = path or (Path.home() / ".pypirc")
-    if pypirc.exists():
-        cp = configparser.RawConfigParser()
-        cp.read(pypirc)
-        if cp.has_section("pypi"):
-            token = cp["pypi"].get("password", "").strip()
-            if token:
-                return {"token": token}
+    token = _read_ini(pypirc).get("pypi", "password", fallback="").strip()
+    if token:
+        return {"token": token}
     if path is not None:
         raise ImportError_(f"no PyPI token found in {path}")
     return _import_from_env_or_file("pypi", None)
@@ -275,9 +306,10 @@ def _import_pypi(path: Path | None) -> dict[str, str]:
 
 def _import_from_env_or_file(provider: str, path: Path | None) -> dict[str, str]:
     if path is not None:
-        if not path.exists():
+        source = _read_source(path)
+        if source is None:
             raise ImportError_(f"file not found: {path}")
-        val = path.read_text().strip()
+        val = source.strip()
         if not val:
             raise ImportError_(f"file is empty: {path}")
         return {"token": val}
