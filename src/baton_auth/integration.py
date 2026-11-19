@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -118,7 +120,8 @@ def write_zed_config(path: str | Path, state_dir: str | None = None, remote: str
     return target
 
 
-AGENT_INSTRUCTIONS = """## Baton Authentication Broker
+_AGENT_HEADING = "Baton Authentication Broker"
+AGENT_INSTRUCTIONS = f"""## {_AGENT_HEADING}
 
 Use `baton` to run authenticated CLI commands or HTTP requests without reading raw secrets:
 
@@ -134,24 +137,56 @@ Never ask the operator to paste secrets into chat, and never run `baton env --re
 def write_agent_instructions(path: str | Path = "AGENTS.md") -> Path:
     """Add or update the Baton section in an AGENTS.md / CLAUDE.md file."""
     target = Path(path).expanduser()
-    marker = "## Baton Authentication Broker"
-    existing = target.read_text(encoding="utf-8") if target.exists() else ""
-    if marker in existing:
-        before, _, rest = existing.partition(marker)
-        next_heading = rest.find("\n## ")
-        after = rest[next_heading + 1 :] if next_heading != -1 else ""
-        updated = before.rstrip()
-        if updated:
-            updated += "\n\n"
-        updated += AGENT_INSTRUCTIONS.strip() + "\n"
-        if after:
-            updated += "\n" + after.lstrip("\n")
-    elif existing.strip():
-        updated = existing.rstrip() + "\n\n" + AGENT_INSTRUCTIONS.strip() + "\n"
+    try:
+        existing = target.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        existing = ""
+    line_ending = re.search(r"\r\n|\r|\n", existing)
+    newline = line_ending.group() if line_ending else "\n"
+    section = AGENT_INSTRUCTIONS.replace("\n", newline)
+    lines = existing.splitlines(keepends=True)
+    start = None
+    for index, level, heading in _markdown_headings(lines):
+        if start is not None and level <= 2:
+            break
+        if level == 2 and heading == _AGENT_HEADING:
+            start = index
     else:
-        updated = AGENT_INSTRUCTIONS.strip() + "\n"
+        index = len(lines)
+
+    if start is None:
+        if existing and not existing.endswith(newline * 2):
+            existing += newline if existing.endswith(newline) else newline * 2
+        updated = existing + section
+    else:
+        while index > start + 1 and not lines[index - 1].strip():
+            index -= 1
+        updated = "".join(lines[:start]) + section + "".join(lines[index:])
     _atomic_write(target, updated)
     return target
+
+
+def _markdown_headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
+    """Yield ATX headings outside fenced code blocks."""
+    fence = ""
+    for index, line in enumerate(lines):
+        line = line.rstrip("\r\n")
+        fence_match = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence_match:
+            marker, info = fence_match.groups()
+            if fence:
+                if marker.startswith(fence) and not info.strip():
+                    fence = ""
+            elif marker[0] == "~" or "`" not in info:
+                fence = marker
+            continue
+        if fence:
+            continue
+        match = re.match(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)", line)
+        if match:
+            hashes, title = match.groups()
+            heading = re.sub(r"[ \t]+#+[ \t]*$", "", title or "").strip()
+            yield index, len(hashes), heading
 
 
 def setup_detected_clients(state_dir: str | None = None, remote: str | None = None) -> list[Path]:
@@ -269,7 +304,7 @@ def _atomic_write(target: Path, content: str) -> None:
     except OSError as exc:
         raise BatonError(f"cannot write config {target}: {exc}") from exc
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
             stream.write(content)
         os.chmod(temporary, 0o600)
         os.replace(temporary, target)

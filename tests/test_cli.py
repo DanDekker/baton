@@ -181,6 +181,34 @@ def test_setup_zed_windsurf_claude_desktop_and_agents_md(env, tmp_path):
     assert "baton run <context>" in content
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_setup_updates_only_the_baton_instructions(tmp_path, newline):
+    target = tmp_path / "AGENTS.md"
+    prefix = (
+        "# Project Notes\n\n"
+        "See ## Baton Authentication Broker in the example below.\n\n"
+        "````markdown\n```\n## Baton Authentication Broker\nAn example.\n````\n\n"
+    ).replace("\n", newline).encode()
+    old_section = (
+        "## Baton Authentication Broker\n\nOld instructions.\n\n"
+        "~~~markdown\n## Example heading\n~~~\n"
+    ).replace("\n", newline).encode()
+    suffix = "\n\n# Project Rules\n\nKeep these rules.\n".replace("\n", newline).encode()
+    target.write_bytes(prefix + old_section + suffix)
+    argv = ["setup", "--client", "agents-md", "--output", str(target)]
+
+    assert main(argv) == 0
+    updated = target.read_bytes()
+    assert updated.startswith(prefix)
+    assert updated.endswith(suffix)
+    assert b"baton run <context>" in updated
+    assert b"Old instructions" not in updated
+    assert b"Example heading" not in updated
+
+    assert main(argv) == 0
+    assert target.read_bytes() == updated
+
+
 def test_custom_provider_auth_and_context(env, capsys):
     assert main([
         "cred", "add", "api", "--provider", "example-api",
